@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1, user-scalable=no" />
+  <title>Camera Overlay 3D</title>
+  <style>
+    html, body { margin:0; height:100%; overflow:hidden; background:#000; }
+    #cam {
+      position:fixed; inset:0;
+      width:100%; height:100%;
+      object-fit:cover;
+    }
+    #gl {
+      position:fixed; inset:0;
+      width:100%; height:100%;
+      pointer-events:none;
+    }
+    #ui {
+      position:fixed; left:12px; top:12px; z-index:10;
+      display:flex; gap:8px; flex-wrap:wrap;
+    }
+    button {
+      font-size:16px; padding:10px 12px; border-radius:12px; border:0;
+      background:rgba(255,255,255,0.9);
+    }
+    #msg {
+      position:fixed; left:12px; bottom:12px; right:12px; z-index:10;
+      color:#fff; background:rgba(0,0,0,0.45);
+      padding:10px 12px; border-radius:12px;
+      font-family: system-ui, sans-serif;
+    }
+  </style>
+  <script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="gl"></canvas>
+
+  <div id="ui">
+    <button id="start">カメラ開始</button>
+    <button data-model="plane.glb">飛行機</button>
+    <button data-model="car.glb">車</button>
+  </div>
+  <div id="msg">「カメラ開始」を押すと背景がカメラになり、3Dが横切ります。</div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+
+
+    const video = document.getElementById("cam");
+    const canvas = document.getElementById("gl");
+    const msg = document.getElementById("msg");
+    const btnStart = document.getElementById("start");
+
+    // ===== Camera background =====
+    async function startCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+    }
+
+    // ===== three.js overlay =====
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias:true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+
+    const scene = new THREE.Scene();
+
+    // 2Dっぽく扱えるように Orthographic
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 100);
+    camera.position.set(0, 0, 10);
+
+    // 影やライティングに凝らない（軽く）
+    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(1, 2, 3);
+    scene.add(dir);
+
+    const loader = new GLTFLoader();
+    // 単体 → 複数に変更
+    let protoRoot = null;     // 元になる整形済みモデル（sceneには直接載せない）
+    let actors = [];          // 画面を流す実体
+    const NUM_ACTORS = 2;     // 2〜3がおすすめ
+    function fitCameraToAspect() {
+      const w = innerWidth, h = innerHeight;
+      renderer.setSize(w, h, false);
+      const aspect = w / h;
+
+      // 高さ基準で -1..1 を維持し、横をaspectで伸ばす
+      camera.left = -aspect;
+      camera.right = aspect;
+      camera.top = 1;
+      camera.bottom = -1;
+      camera.updateProjectionMatrix();
+    }
+    addEventListener("resize", fitCameraToAspect);
+    fitCameraToAspect();
+
+function clearActors() {
+  for (const a of actors) scene.remove(a.g);
+  actors = [];
+  protoRoot = null;
+}
+
+function rand(min, max) {
+  return min + Math.random() * (max - min);
+}
+
+// カメラ範囲内に収めるための“安全マージン”
+function safeY() {
+  const margin = 0.15;
+  return rand(camera.bottom + margin, camera.top - margin);
+}
+
+async function loadModel(path) {
+  // 既存を全消し
+  clearActors();
+
+  return new Promise((resolve, reject) => {
+    loader.load(path, (gltf) => {
+      // ====== ここは今の「センタリング＆スケール正規化」ロジックを踏襲 ======
+      const wrapper = new THREE.Group();
+      const root = gltf.scene;
+      wrapper.add(root);
+
+      root.updateWorldMatrix(true, true);
+      const box = new THREE.Box3().setFromObject(root);
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+
+      // 原点へ寄せる（見失い対策）
+      root.position.sub(center);
+
+      // 画面に収まるようにスケール正規化
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const target = 0.8;
+      const s = target / maxDim;
+      wrapper.scale.setScalar(s);
+// 5) 見栄え用の回転（飛行機だけ横固定）
+const isPlane = /plane/i.test(path);
+
+// ※ここは機体データの向きで微調整が必要になることがある
+// まずは「上から → 横」に倒す目的で X を -90°、進行方向合わせで Y を +90° を推奨
+if (isPlane) {
+ wrapper.rotation.set(Math.PI / -2, 0,0);
+} else {
+  wrapper.rotation.set(0, 0, 0);
+}
+
+// tick 側で参照できるように持たせとく
+wrapper.userData.isPlane = isPlane;
+      // 例：横向きにしたいなら Y を 90度（必要に応じて調整）
+      // wrapper.rotation.y = Math.PI * 0.5;
+
+      // prototypeとして保持（sceneには載せない）
+      protoRoot = wrapper;
+
+      // ====== 実体（actors）を複数生成 ======
+      const marginX = 0.8;
+      const spacing = 1.2; // 機体間の“時間差”に相当（大きいほど間が空く）
+
+      for (let i = 0; i < NUM_ACTORS; i++) {
+        const g = protoRoot.clone(true);
+
+        // 左の外から、少しずつズラして開始（=別タイミングで出てくる）
+        g.position.set(camera.left - marginX - i * spacing, safeY(), 0);
+
+        scene.add(g);
+
+        actors.push({
+          g,
+          baseY: g.position.y,
+          ampY: rand(0.02, 0.10),          // 上下の揺れ幅（不要なら0）
+          freqY: rand(1.0, 2.0),           // 揺れ速度
+          phaseY: rand(0, Math.PI * 2),
+          speed: 0.45 * rand(0.85, 1.15),  // ちょい速度差
+        });
+      }
+
+      resolve();
+    }, undefined, reject);
+  });
+}
+   
+
+    // ===== simple “fly” animation =====
+    let speed = 0.45; // 大きいほど速い（端末により調整）
+    let last = performance.now();
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  const t = now * 0.001;
+  const marginX = 0.8;
+
+  for (const a of actors) {
+    a.g.position.x += a.speed * dt;
+
+    // 上下の揺れ（いらんかったら a.ampY を 0 に）
+    a.g.position.y = a.baseY + a.ampY * Math.sin(t * a.freqY + a.phaseY);
+
+    // 右端を超えたら左へ（再出現時にYや速度を少し変える）
+    const rightOut = camera.right + marginX;
+    if (a.g.position.x > rightOut) {
+      a.g.position.x = camera.left - marginX - rand(0.0, 1.5); // 少しランダムに間を作る
+      a.baseY = safeY();
+      a.speed = 0.45 * rand(0.85, 1.15);
+      a.ampY = rand(0.02, 0.10);
+      a.freqY = rand(1.0, 2.0);
+      a.phaseY = rand(0, Math.PI * 2);
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(tick);
+
+
+    // ===== UI =====
+    btnStart.addEventListener("click", async () => {
+      try {
+        await startCamera();
+        msg.textContent = "OK。モデル切替もできます（飛行機/車）。";
+      } catch (e) {
+        msg.textContent = "カメラ起動に失敗。HTTPS配信か、権限/ブラウザ設定を確認して。";
+        console.error(e);
+      }
+    });
+
+    document.querySelectorAll("button[data-model]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const path = btn.getAttribute("data-model");
+        try {
+          await loadModel(path);
+          msg.textContent = `${path} を表示中。`;
+        } catch (e) {
+          msg.textContent = `${path} の読み込みに失敗。GLB配置とパスを確認して。`;
+          console.error(e);
+        }
+      });
+    });
+
+    // 初期で飛行機を読み込む（不要なら消してOK）
+    loadModel("plane.glb").catch(() => {});
+  </script>
+</body>
+</html>
